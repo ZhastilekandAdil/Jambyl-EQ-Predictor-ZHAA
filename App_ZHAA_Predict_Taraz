@@ -1,0 +1,315 @@
+# app_eq_gui.py
+import os
+import threading
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+
+from zhambyl_eq_core import (
+    fetch_100_years,
+    analyze,
+    predict_next_event,
+    offline_summary,
+    MIN_MAG,
+    REGION,
+    PNG_BY_YEAR,
+)
+
+# Глобал айнымалылар
+text_output: tk.Text | None = None
+btn_analyze: ttk.Button | None = None
+btn_open_chart: ttk.Button | None = None
+btn_save: ttk.Button | None = None
+status_var: tk.StringVar | None = None
+last_summary: str | None = None
+
+
+# -------- Көмекші функциялар --------
+def set_status(msg: str):
+    """Төмендегі статус жолағын жаңарту."""
+    if status_var is not None:
+        status_var.set(msg)
+
+
+def write_text(msg: str):
+    """Мәтіндік аймаққа жазу (readonly режимін сақтап)."""
+    global text_output
+    if text_output is None:
+        return
+    text_output.config(state="normal")
+    text_output.delete("1.0", tk.END)
+    text_output.insert(tk.END, msg)
+    text_output.config(state="disabled")
+    text_output.update_idletasks()
+
+
+# -------- Нәтижені файлға сақтау --------
+def save_summary_to_file():
+    global last_summary
+    if not last_summary:
+        messagebox.showinfo("Сақтау", "Алдымен анализ жасап алыңыз.")
+        return
+
+    file_path = filedialog.asksaveasfilename(
+        defaultextension=".txt",
+        filetypes=[
+            ("Text файлы", "*.txt"),
+            ("Markdown", "*.md"),
+            ("Барлық файлдар", "*.*"),
+        ],
+        title="Қорытындыны файлға сақтау",
+    )
+    if not file_path:
+        return
+
+    try:
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(last_summary)
+        messagebox.showinfo("Сақталды", f"Қорытынды файлға сақталды:\n{file_path}")
+    except Exception as e:
+        messagebox.showerror("Қате", f"Файлды сақтау кезінде қате орын алды:\n{e}")
+
+
+# -------- Графикті ашу --------
+def open_chart():
+    png_path = os.path.abspath(PNG_BY_YEAR)
+    if not os.path.exists(png_path):
+        messagebox.showwarning(
+            "График табылмады",
+            "График файлы табылмады.\n\nАлдымен анализ жасап, содан кейін қайта көріңіз.",
+        )
+        return
+    try:
+        os.startfile(png_path)  # Windows-та әдепкі сурет қарағышпен ашылады
+    except Exception as e:
+        messagebox.showerror("Қате", f"Графикті ашу мүмкін болмады:\n{e}")
+
+
+# -------- Анализді бөлек ағынға шығару --------
+def run_analysis():
+    global btn_analyze, btn_open_chart, btn_save, last_summary
+
+    if text_output is None or btn_analyze is None:
+        return
+
+    # UI: басталғанын көрсету
+    last_summary = None
+    write_text("Деректер жүктелуде, күте тұрыңыз...\n")
+    set_status("USGS серверінен деректер жүктелуде...")
+    btn_analyze.config(state="disabled")
+    if btn_open_chart is not None:
+        btn_open_chart.config(state="disabled")
+    if btn_save is not None:
+        btn_save.config(state="disabled")
+    text_output.config(cursor="watch")
+
+    def job():
+        global last_summary
+        try:
+            df = fetch_100_years(min_mag=MIN_MAG, region=REGION, cooldown=0.6)
+            if df.empty:
+                msg = (
+                    "Анализ үшін дерек келмеді.\n\n"
+                    "Интернет қосылымын немесе USGS қолжетімділігін тексеріп, "
+                    "кейінірек қайта байқап көріңіз."
+                )
+                write_text(msg)
+                set_status("Дерек табылмады")
+                return
+
+            # Консольге шығатын толық анализ (жылдық графикті PNG_BY_YEAR қылып сақтайды)
+            analyze(df)
+
+            pred = predict_next_event(df, lookback_events=200)
+            if pred:
+                pred_dt, pred_mag, median_days = pred
+                summary = offline_summary(df, pred, median_days=median_days)
+            else:
+                summary = offline_summary(df, pred=None)
+
+            last_summary = summary
+            final_text = (
+                summary
+                + "\n\n"
+                + f"(Жылдық график \"{PNG_BY_YEAR}\" файлы ретінде ағымдағы папкада сақталды.)"
+            )
+            write_text(final_text)
+            set_status("Анализ және болжам сәтті аяқталды")
+
+            # График пен сақтауды қолжетімді ету
+            if btn_open_chart is not None:
+                btn_open_chart.config(state="normal")
+            if btn_save is not None:
+                btn_save.config(state="normal")
+
+        except Exception as e:
+            write_text(f"Қате орын алды:\n{e}")
+            set_status("Қате орын алды, консольді тексеріңіз")
+        finally:
+            if btn_analyze is not None:
+                btn_analyze.config(state="normal")
+            if text_output is not None:
+                text_output.config(cursor="xterm")
+
+    threading.Thread(target=job, daemon=True).start()
+
+
+# -------- Негізгі UI --------
+def main():
+    global text_output, btn_analyze, btn_open_chart, btn_save, status_var
+
+    root = tk.Tk()
+    root.title("Жамбыл облысы – жер сілкінісін анализдеу және болжау")
+    root.geometry("950x580")
+    root.minsize(860, 500)
+
+    # Иконка (егер eq_icon.ico бар болса)
+    try:
+        icon_path = os.path.join(os.path.dirname(__file__), "eq_icon.ico")
+        if os.path.exists(icon_path):
+            root.iconbitmap(icon_path)
+    except Exception:
+        pass
+
+    # ---- Тема және стиль ----
+    style = ttk.Style()
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+
+    bg_main = "#f3f4f6"
+    bg_panel = "#ffffff"
+
+    root.configure(bg=bg_main)
+    style.configure("TFrame", background=bg_main)
+    style.configure("Card.TFrame", background=bg_panel, relief="flat")
+    style.configure("Title.TLabel", font=("Segoe UI", 16, "bold"), background=bg_main)
+    style.configure(
+        "Subtitle.TLabel", font=("Segoe UI", 10), foreground="#555555", background=bg_main
+    )
+    style.configure("TButton", font=("Segoe UI", 10), padding=6)
+
+    # ---- Жоғарғы панель: тақырып + батырмалар ----
+    top_frame = ttk.Frame(root)
+    top_frame.pack(side=tk.TOP, fill=tk.X, padx=16, pady=(12, 6))
+
+    title_label = ttk.Label(
+        top_frame,
+        text="Жамбыл облысы бойынша жер сілкінісі деректерін талдау және болжау",
+        style="Title.TLabel",
+        anchor="w",
+    )
+    title_label.grid(row=0, column=0, columnspan=3, sticky="w")
+
+    subtitle_label = ttk.Label(
+        top_frame,
+        text=(
+            "USGS ашық каталогы негізінде 100 жылдық статистика және "
+            "интервал-медиана әдісі арқылы келесі оқиғаны болжау."
+        ),
+        style="Subtitle.TLabel",
+        anchor="w",
+    )
+    subtitle_label.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 8))
+
+    # Батырмалар
+    btn_analyze = ttk.Button(
+        top_frame,
+        text="100 жылдық анализ + болжам",
+        command=run_analysis,
+        width=28,
+    )
+    btn_analyze.grid(row=2, column=0, sticky="w", pady=(2, 0))
+
+    btn_open_chart = ttk.Button(
+        top_frame,
+        text="Графикті ашу",
+        command=open_chart,
+        width=16,
+        state="disabled",
+    )
+    btn_open_chart.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(2, 0))
+
+    btn_save = ttk.Button(
+        top_frame,
+        text="Қорытындыны сақтау",
+        command=save_summary_to_file,
+        width=18,
+        state="disabled",
+    )
+    btn_save.grid(row=2, column=2, sticky="e", padx=(8, 0), pady=(2, 0))
+
+    # ---- Жоба туралы батырмасы жеке оң жақта ----
+    btn_info = ttk.Button(
+        top_frame,
+        text="Жоба туралы",
+        command=lambda: messagebox.showinfo(
+            "Жоба туралы",
+            (
+                "Бұл десктоп-қосымша Жамбыл облысы үшін USGS тарихи жер сілкінісі "
+                "деректерін талдайды.\n\n"
+                f"• Минималды магнитуда (MIN_MAG): {MIN_MAG:.1f}\n"
+                "• Геобокс: Жамбыл облысы маңы (ендік/бойлық шектері zhambyl_eq_core ішінде)\n"
+                "• Болжау: соңғы оқиғалар арасындағы интервалдардың медианасы "
+                "және магнитуданың медианасы негізінде.\n\n"
+                "Авторлар: Жолболды Жастілек, Абзалбек Әділ\n"
+                "Жетекші: Рахбаев Адай Аманғалиұлы."
+            ),
+        ),
+    )
+    btn_info.grid(row=0, column=3, rowspan=2, sticky="e", padx=(16, 0))
+
+    top_frame.columnconfigure(0, weight=1)
+    top_frame.columnconfigure(1, weight=0)
+    top_frame.columnconfigure(2, weight=0)
+    top_frame.columnconfigure(3, weight=0)
+
+    # ---- Нәтиже картасы (Text + Scrollbar) ----
+    card_frame = ttk.Frame(root, style="Card.TFrame")
+    card_frame.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 8))
+
+    text_output = tk.Text(
+        card_frame,
+        wrap="word",
+        font=("Consolas", 11),
+        bg=bg_panel,
+        relief="flat",
+        padx=10,
+        pady=10,
+    )
+    text_output.grid(row=0, column=0, sticky="nsew")
+
+    scroll_y = ttk.Scrollbar(card_frame, orient="vertical", command=text_output.yview)
+    scroll_y.grid(row=0, column=1, sticky="ns")
+    text_output.configure(yscrollcommand=scroll_y.set)
+
+    card_frame.rowconfigure(0, weight=1)
+    card_frame.columnconfigure(0, weight=1)
+
+    # Бастапқы мәтін
+    text_output.insert(
+        tk.END,
+        (
+            "Анализді бастау үшін жоғарыдағы «100 жылдық анализ + болжам» батырмасын басыңыз.\n"
+            "Нәтижеде уақыт аралығы, оқиға саны, орташа және максималды магнитуда, "
+            "келесі ықтимал оқиғаның уақыты мен магнитудасы шығарылады.\n"
+            "Сондай-ақ жылдық санақтың бағандық графигі PNG файл ретінде сақталады.\n"
+        ),
+    )
+    text_output.config(state="disabled")
+
+    # ---- Төменгі статус жолағы ----
+    status_var = tk.StringVar(value="Дерек жүктелмеді")
+    status_bar = ttk.Label(
+        root,
+        textvariable=status_var,
+        anchor="w",
+        style="Subtitle.TLabel",
+    )
+    status_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=16, pady=(0, 8))
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
